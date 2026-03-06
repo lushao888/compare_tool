@@ -1,0 +1,7 @@
+{
+  "template_path": "E:\\ST测试\\ST012\\templeate.xlsx",
+  "image_dir": "E:\\ST测试\\ST012\\102",
+  "compare_dir": "E:\\ST测试\\ST012\\DT2",
+  "tesseract_path": "D:\\soft\\Tesseract-OCR\\tesseract.exe",
+  "output_path": "E:\\ST测试\\ST012\\checkResult.xlsx"
+}
