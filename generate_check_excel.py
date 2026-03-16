@@ -1,10 +1,23 @@
 import os
 import re
+from datetime import datetime
 from collections import defaultdict
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 import sys
 import json
+
+
+def output_path_with_timestamp(path):
+    """在输出文件名中插入时间戳，如 checkResult.xlsx -> checkResult_2025-03-16_143022.xlsx"""
+    if not path:
+        return path
+    folder = os.path.dirname(path)
+    base = os.path.basename(path)
+    name, ext = os.path.splitext(base)
+    ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    new_base = f"{name}_{ts}{ext}"
+    return os.path.join(folder, new_base)
 
 
 def natural_key(s):
@@ -15,11 +28,71 @@ def natural_key(s):
 
 
 import hashlib
+import difflib
 from PIL import Image, ImageChops
 import pytesseract
 
 # Tesseract 路径将在 main 中配置
 # pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+
+# 差异描述最大长度，避免 Remark 单元格过长
+MAX_DIFF_SNIPPET = 40
+MAX_DIFF_COUNT = 0  # 最多展示几处差异片段，0 表示不限制
+
+
+def _get_region_name(left, top, width, height, img_width, img_height):
+    """根据边界框占图片的位置返回区域描述（左上角/右上角/中部等）"""
+    if not img_width or not img_height:
+        return "某区域"
+    cx = left + width / 2
+    cy = top + height / 2
+    third_w, third_h = img_width / 3, img_height / 3
+    if cx < third_w:
+        h_pos = "左"
+    elif cx < 2 * third_w:
+        h_pos = "中"
+    else:
+        h_pos = "右"
+    if cy < third_h:
+        v_pos = "上"
+    elif cy < 2 * third_h:
+        v_pos = "中"
+    else:
+        v_pos = "下"
+    if h_pos == "中" and v_pos == "中":
+        return "中部"
+    return f"{v_pos}{h_pos}部"
+
+
+def _format_text_diff_only(t1, t2):
+    """只展示差异片段，避免整段 OCR 写入 Remark。返回简短描述。"""
+    t1, t2 = " ".join(t1.split()), " ".join(t2.split())
+    if t1 == t2:
+        return None
+    matcher = difflib.SequenceMatcher(None, t1, t2)
+    parts = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal" and (i2 - i1 or j2 - j1):
+            s1 = t1[i1:i2].strip() or "(空)"
+            s2 = t2[j1:j2].strip() or "(空)"
+            # 过长则截断
+            if len(s1) > MAX_DIFF_SNIPPET:
+                s1 = s1[: MAX_DIFF_SNIPPET - 2] + "…"
+            if len(s2) > MAX_DIFF_SNIPPET:
+                s2 = s2[: MAX_DIFF_SNIPPET - 2] + "…"
+            parts.append((s2, s1))  # 期望, 实际
+            if MAX_DIFF_COUNT > 0 and len(parts) >= MAX_DIFF_COUNT:
+                break
+    if not parts:
+        return f"内容不同: 期望 \"{t2[:MAX_DIFF_SNIPPET]}…\" 实际 \"{t1[:MAX_DIFF_SNIPPET]}…\""
+    lines = []
+    for i, (exp, act) in enumerate(parts):
+        if len(parts) > 1:
+            lines.append(f"差异{i+1}: 期望 '{exp}' 实际 '{act}'")
+        else:
+            lines.append(f"期望 '{exp}' 实际 '{act}'")
+    return "内容不同: " + "；".join(lines)
+
 
 def calculate_file_hash(file_path):
     """计算文件的MD5哈希值"""
@@ -52,10 +125,39 @@ def compare_images(file1, file2):
                 text2 = pytesseract.image_to_string(img2).strip()
                 
                 if text1 != text2:
-                    # 简化输出，去除多余空白
-                    t1 = " ".join(text1.split())
-                    t2 = " ".join(text2.split())
-                    return False, f"内容不同:\n期望: \"{t2}\"\n实际: \"{t1}\""
+                    # 精简差异：只展示差异片段，并尽量标出区域（如“图片左上角区域”）
+                    msg = _format_text_diff_only(text1, text2)
+                    region_desc = ""
+                    try:
+                        # 使用 image_to_data 获取每个词的位置，定位首处差异所在区域
+                        out_type = getattr(pytesseract, "Output", None)
+                        if out_type is None:
+                            out_type = getattr(__import__("pytesseract").pytesseract, "Output", None)
+                        if out_type is not None:
+                            data1 = pytesseract.image_to_data(img1, output_type=out_type.DICT)
+                            data2 = pytesseract.image_to_data(img2, output_type=out_type.DICT)
+                            # DICT 格式: {"text": [...], "left": [...], "top": [...], "width": [...], "height": [...]}
+                            texts1 = data1.get("text") or []
+                            texts2 = data2.get("text") or []
+                            lefts = data1.get("left") or []
+                            tops = data1.get("top") or []
+                            widths = data1.get("width") or []
+                            heights = data1.get("height") or []
+                            for i in range(len(texts1)):
+                                w1 = (texts1[i] or "").strip()
+                                w2 = (texts2[i] or "").strip() if i < len(texts2) else ""
+                                if w1 != w2:
+                                    left = int(lefts[i]) if i < len(lefts) else 0
+                                    top = int(tops[i]) if i < len(tops) else 0
+                                    ww = int(widths[i]) if i < len(widths) else 0
+                                    hh = int(heights[i]) if i < len(heights) else 0
+                                    region_desc = _get_region_name(left, top, ww, hh, img1.size[0], img1.size[1])
+                                    break
+                    except Exception:
+                        pass
+                    if region_desc:
+                        msg = f"图片{region_desc}区域内容不同: {msg}"
+                    return False, msg or f"内容不同: 期望 \"{text2[:50]}…\" 实际 \"{text1[:50]}…\""
                 else:
                     return False, "像素不同但文字相同"
             except Exception as e:
@@ -252,7 +354,7 @@ def main():
             cfg = json.load(f)
         template_path = cfg["template_path"]
         img_dir = cfg["image_dir"]
-        output_path = cfg["output_path"]
+        output_path = output_path_with_timestamp(cfg["output_path"])
         compare_dir = cfg.get("compare_dir")
         
         # 配置Tesseract路径
