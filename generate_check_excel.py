@@ -1,11 +1,16 @@
 import os
 import re
+import sys
+import json
+import csv
+import warnings
 from datetime import datetime
 from collections import defaultdict
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
-import sys
-import json
+
+# 忽略 openpyxl 在打开“无默认样式”工作簿时的提示（模板可无 default style）
+warnings.filterwarnings("ignore", message="Workbook contains no default style", module="openpyxl.styles.stylesheet")
 
 
 def output_path_with_timestamp(path):
@@ -38,6 +43,52 @@ import pytesseract
 # 差异描述最大长度，避免 Remark 单元格过长
 MAX_DIFF_SNIPPET = 40
 MAX_DIFF_COUNT = 0  # 最多展示几处差异片段，0 表示不限制
+# 短文本阈值：对于较短的区域文本，直接整体比较，避免被拆成多个差异片段
+SHORT_FIELD_THRESHOLD = 30
+
+# 调试：将图片 OCR 解析到的完整内容按行打印到控制台/日志；由 config.json 覆盖
+PRINT_FULL_OCR_IMAGE = False
+OCR_DEBUG_LOG_PATH = None  # 非空时同时写入该日志文件（追加）
+
+# 区域层：将图片划分为网格，对每块单独 OCR 再比较（便于定位 Order No.、日期等字段）
+GRID_ROWS = 3
+GRID_COLS = 3
+# 区域名顺序：先按行再按列，如 左上部、中上部、右上部、左中部、中部、右中部、左下部、中下部、右下部
+GRID_REGION_NAMES = ("左上部", "中上部", "右上部", "左中部", "中部", "右中部", "左下部", "中下部", "右下部")
+
+
+def _grid_region_name(row_index, col_index):
+    """根据网格行列索引返回区域名（用于区域层描述）"""
+    if 0 <= row_index < GRID_ROWS and 0 <= col_index < GRID_COLS:
+        idx = row_index * GRID_COLS + col_index
+        if idx < len(GRID_REGION_NAMES):
+            return GRID_REGION_NAMES[idx]
+    return "某区域"
+
+
+def _ocr_regions(img, rows, cols):
+    """
+    将图片按 rows×cols 网格裁剪，对每块做 OCR，返回 [(区域名, 文本), ...]。
+    顺序与 GRID_REGION_NAMES 一致。
+    """
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return []
+    result = []
+    for ri in range(rows):
+        for ci in range(cols):
+            x0 = int(ci * w / cols)
+            y0 = int(ri * h / rows)
+            x1 = int((ci + 1) * w / cols)
+            y1 = int((ri + 1) * h / rows)
+            crop = img.crop((x0, y0, x1, y1))
+            try:
+                text = pytesseract.image_to_string(crop).strip()
+            except Exception:
+                text = ""
+            name = _grid_region_name(ri, ci)
+            result.append((name, text))
+    return result
 
 
 def _get_region_name(left, top, width, height, img_width, img_height):
@@ -65,10 +116,26 @@ def _get_region_name(left, top, width, height, img_width, img_height):
 
 
 def _format_text_diff_only(t1, t2):
-    """只展示差异片段，避免整段 OCR 写入 Remark。返回简短描述。"""
+    """只展示差异片段，避免整段 OCR 写入 Remark。返回简短描述。
+
+    方案 C：若文本较短（例如一个字段），整体作为一个单元比较，避免拆成多个差异。
+    """
     t1, t2 = " ".join(t1.split()), " ".join(t2.split())
     if t1 == t2:
         return None
+
+    # 对于较短的字段，直接整体比较，避免 SequenceMatcher 拆成多个差异块
+    if max(len(t1), len(t2)) <= SHORT_FIELD_THRESHOLD:
+        exp = t2 or "(空)"
+        act = t1 or "(空)"
+        # 截断展示
+        if len(exp) > MAX_DIFF_SNIPPET:
+            exp = exp[: MAX_DIFF_SNIPPET - 2] + "…"
+        if len(act) > MAX_DIFF_SNIPPET:
+            act = act[: MAX_DIFF_SNIPPET - 2] + "…"
+        return f"内容不同: 期望 '{exp}' 实际 '{act}'"
+
+    # 文本较长时，仍按差异片段拆分，但“每个区域只保留第一处差异”
     matcher = difflib.SequenceMatcher(None, t1, t2)
     parts = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -81,8 +148,8 @@ def _format_text_diff_only(t1, t2):
             if len(s2) > MAX_DIFF_SNIPPET:
                 s2 = s2[: MAX_DIFF_SNIPPET - 2] + "…"
             parts.append((s2, s1))  # 期望, 实际
-            if MAX_DIFF_COUNT > 0 and len(parts) >= MAX_DIFF_COUNT:
-                break
+            # 方案 A：对单个区域只输出第一条差异，后面的忽略
+            break
     if not parts:
         return f"内容不同: 期望 \"{t2[:MAX_DIFF_SNIPPET]}…\" 实际 \"{t1[:MAX_DIFF_SNIPPET]}…\""
     lines = []
@@ -92,6 +159,48 @@ def _format_text_diff_only(t1, t2):
         else:
             lines.append(f"期望 '{exp}' 实际 '{act}'")
     return "内容不同: " + "；".join(lines)
+
+
+def _diff_lines_aligned(lines1, lines2, max_line_diffs=15, snippet_len=80):
+    """
+    用 SequenceMatcher 对两段行序列做对齐，只返回「有对应关系的差异行」。
+    lines1=实际，lines2=期望。返回 [(期望行号, 实际行号, 期望片段, 实际片段), ...]
+    避免按行号硬对齐时错位（如两边行数/空行不同导致行9对错行）。
+    """
+    def trunc(s):
+        s = s or ""
+        return s[:snippet_len] + ("…" if len(s) > snippet_len else "")
+
+    matcher = difflib.SequenceMatcher(None, lines1, lines2)
+    diffs = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "replace":
+            n = min(i2 - i1, j2 - j1)
+            for k in range(n):
+                diffs.append((j1 + k + 1, i1 + k + 1, trunc(lines2[j1 + k]), trunc(lines1[i1 + k])))
+                if len(diffs) >= max_line_diffs:
+                    return diffs
+            for k in range(n, i2 - i1):
+                diffs.append((j1 + 1, i1 + k + 1, "(无对应行)", trunc(lines1[i1 + k])))
+                if len(diffs) >= max_line_diffs:
+                    return diffs
+            for k in range(n, j2 - j1):
+                diffs.append((j1 + k + 1, i1 + 1, trunc(lines2[j1 + k]), "(无对应行)"))
+                if len(diffs) >= max_line_diffs:
+                    return diffs
+        elif tag == "delete":
+            # 实际多出行（期望无对应）
+            for k in range(i2 - i1):
+                diffs.append((j1 + 1, i1 + k + 1, "(无对应行)", trunc(lines1[i1 + k])))
+                if len(diffs) >= max_line_diffs:
+                    return diffs
+        elif tag == "insert":
+            # 期望多出行（实际无对应）
+            for k in range(j2 - j1):
+                diffs.append((j1 + k + 1, i1 + 1, trunc(lines2[j1 + k]), "(无对应行)"))
+                if len(diffs) >= max_line_diffs:
+                    return diffs
+    return diffs
 
 
 def calculate_file_hash(file_path):
@@ -107,69 +216,267 @@ def calculate_file_hash(file_path):
         return None
 
 def compare_images(file1, file2):
-    """比较两张图片的像素内容，如果不同则尝试OCR识别文字"""
+    """比较两张图片：先看像素是否不同，如不同则整图 OCR 按行对比。"""
     try:
         img1 = Image.open(file1).convert('RGB')
         img2 = Image.open(file2).convert('RGB')
-        
+
         # 尺寸必须相同
         if img1.size != img2.size:
             return False, "图片尺寸不同"
-            
-        # 比较像素差异
+
+        # 像素差异：整图 OCR 后按「行对齐」找差异，避免仅按行号逐行对比导致错位
         diff = ImageChops.difference(img1, img2)
         if diff.getbbox():
-            # 像素不同，尝试OCR对比文字
             try:
-                text1 = pytesseract.image_to_string(img1).strip()
-                text2 = pytesseract.image_to_string(img2).strip()
-                
-                if text1 != text2:
-                    # 精简差异：只展示差异片段，并尽量标出区域（如“图片左上角区域”）
-                    msg = _format_text_diff_only(text1, text2)
-                    region_desc = ""
-                    try:
-                        # 使用 image_to_data 获取每个词的位置，定位首处差异所在区域
-                        out_type = getattr(pytesseract, "Output", None)
-                        if out_type is None:
-                            out_type = getattr(__import__("pytesseract").pytesseract, "Output", None)
-                        if out_type is not None:
-                            data1 = pytesseract.image_to_data(img1, output_type=out_type.DICT)
-                            data2 = pytesseract.image_to_data(img2, output_type=out_type.DICT)
-                            # DICT 格式: {"text": [...], "left": [...], "top": [...], "width": [...], "height": [...]}
-                            texts1 = data1.get("text") or []
-                            texts2 = data2.get("text") or []
-                            lefts = data1.get("left") or []
-                            tops = data1.get("top") or []
-                            widths = data1.get("width") or []
-                            heights = data1.get("height") or []
-                            for i in range(len(texts1)):
-                                w1 = (texts1[i] or "").strip()
-                                w2 = (texts2[i] or "").strip() if i < len(texts2) else ""
-                                if w1 != w2:
-                                    left = int(lefts[i]) if i < len(lefts) else 0
-                                    top = int(tops[i]) if i < len(tops) else 0
-                                    ww = int(widths[i]) if i < len(widths) else 0
-                                    hh = int(heights[i]) if i < len(heights) else 0
-                                    region_desc = _get_region_name(left, top, ww, hh, img1.size[0], img1.size[1])
-                                    break
-                    except Exception:
-                        pass
-                    if region_desc:
-                        msg = f"图片{region_desc}区域内容不同: {msg}"
-                    return False, msg or f"内容不同: 期望 \"{text2[:50]}…\" 实际 \"{text1[:50]}…\""
-                else:
-                    return False, "像素不同但文字相同"
+                text1 = pytesseract.image_to_string(img1) or ""
+                text2 = pytesseract.image_to_string(img2) or ""
+                lines1 = [l.strip() for l in text1.splitlines()]
+                lines2 = [l.strip() for l in text2.splitlines()]
+                if PRINT_FULL_OCR_IMAGE:
+                    block = []
+                    block.append("\n" + "=" * 60)
+                    block.append(f"【实际】图片 OCR 全文(按行): {os.path.basename(file1)}")
+                    block.append("=" * 60)
+                    for idx, line in enumerate(lines1, 1):
+                        block.append(f"  行{idx}: {line}")
+                    block.append("\n" + "=" * 60)
+                    block.append(f"【期望】图片 OCR 全文(按行): {os.path.basename(file2)}")
+                    block.append("=" * 60)
+                    for idx, line in enumerate(lines2, 1):
+                        block.append(f"  行{idx}: {line}")
+                    block.append("=" * 60 + "\n")
+                    text = "\n".join(block)
+                    print(text)
+                    if OCR_DEBUG_LOG_PATH:
+                        try:
+                            with open(OCR_DEBUG_LOG_PATH, "a", encoding="utf-8") as logf:
+                                logf.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " 对比: " + os.path.basename(file1) + " vs " + os.path.basename(file2) + "\n")
+                                logf.write(text)
+                                logf.write("\n")
+                        except Exception as e:
+                            print(f"写入 OCR 日志失败: {e}")
+                diffs = _diff_lines_aligned(lines1, lines2, max_line_diffs=15, snippet_len=80)
+                if not diffs:
+                    return False, "图片像素不同但识别文本相同"
+                parts = []
+                for line_num_exp, line_num_act, expected, actual in diffs:
+                    parts.append(f"行{line_num_exp} 期望: {expected}")
+                    parts.append(f"行{line_num_act} 实际: {actual}")
+                if len(diffs) >= 15:
+                    parts.append("… 仅展示前 15 处行差异")
+                return False, "\n".join(parts)
             except Exception as e:
-                # OCR失败（可能未安装Tesseract），回退到仅报告像素不同
-                print(f"OCR识别失败: {e}")
-                return False, "像素内容不同"
-                
+                print(f"图片 OCR 失败: {e}")
+                return False, "图片像素不同（无法识别文本）"
+
         return True, "相同"
-    except Exception as e:
+    except Exception:
         # 如果不是图片或打开失败，回退到二进制哈希对比
-        # print(f"图片对比失败，转为二进制对比: {e}")
         return compare_files_binary(file1, file2)
+
+def _excel_cell_value_str(v):
+    """将单元格值转为可比较的字符串（None/空视为 ''，数字统一格式）"""
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        if v == int(v):
+            return str(int(v))
+        return str(v)
+    return str(v).strip()
+
+
+def _excel_cell_equal(v1, v2):
+    """判断两个单元格值是否视为相等"""
+    return _excel_cell_value_str(v1) == _excel_cell_value_str(v2)
+
+
+def compare_excel_files(file1, file2):
+    """
+    比较两个 Excel 文件内容：逐工作表、逐单元格对比，并检查内嵌图片数量。
+    返回 (是否相同, 差异说明)，差异说明中会列出具体单元格及期望/实际值。
+    """
+    if not os.path.exists(file1) or not os.path.exists(file2):
+        return False, "文件不存在"
+    try:
+        wb1 = load_workbook(file1, data_only=True)
+        wb2 = load_workbook(file2, data_only=True)
+    except Exception as e:
+        return False, f"Excel 无法打开: {e}"
+    try:
+        cell_diffs = []  # (sheet_name, cell_ref, value_actual, value_expected)
+        other_diffs = []  # 工作表缺失、内嵌图片数量等
+        sheets1 = {s.title: s for s in wb1.worksheets}
+        sheets2 = {s.title: s for s in wb2.worksheets}
+        all_sheets = sorted(set(sheets1) | set(sheets2))
+
+        for sheet_name in all_sheets:
+            ws1 = sheets1.get(sheet_name)
+            ws2 = sheets2.get(sheet_name)
+            if ws1 is None:
+                other_diffs.append(f"工作表 '{sheet_name}' 仅存在于期望文件中")
+                continue
+            if ws2 is None:
+                other_diffs.append(f"工作表 '{sheet_name}' 仅存在于实际文件中")
+                continue
+            max_row = max(ws1.max_row or 0, ws2.max_row or 0)
+            max_col = max(ws1.max_column or 0, ws2.max_column or 0)
+            for r in range(1, max_row + 1):
+                for c in range(1, max_col + 1):
+                    v1 = ws1.cell(row=r, column=c).value
+                    v2 = ws2.cell(row=r, column=c).value
+                    if not _excel_cell_equal(v1, v2):
+                        ref = f"{get_column_letter(c)}{r}"
+                        s1 = _excel_cell_value_str(v1) or "(空)"
+                        s2 = _excel_cell_value_str(v2) or "(空)"
+                        if len(s1) > MAX_DIFF_SNIPPET:
+                            s1 = s1[: MAX_DIFF_SNIPPET - 2] + "…"
+                        if len(s2) > MAX_DIFF_SNIPPET:
+                            s2 = s2[: MAX_DIFF_SNIPPET - 2] + "…"
+                        cell_diffs.append((sheet_name, ref, s1, s2))
+
+        # 内嵌图片数量比较（.xlsx 为 zip，xl/media 下为图片）
+        try:
+            import zipfile
+            def count_media(path):
+                try:
+                    with zipfile.ZipFile(path, "r") as z:
+                        return len([n for n in z.namelist() if n.startswith("xl/media/")])
+                except Exception:
+                    return None
+            n1, n2 = count_media(file1), count_media(file2)
+            if n1 is not None and n2 is not None and n1 != n2:
+                other_diffs.append(f"内嵌图片数量不同: 期望 {n2} 张 实际 {n1} 张")
+        except Exception:
+            pass
+
+        if not cell_diffs and not other_diffs:
+            return True, "相同"
+
+        # 表格形式输出：Sheet | Cell | Value 1(实际) | Value 2(期望) | Change Description
+        sep = " | "
+        header = sep.join(["Sheet", "Cell", "Value 1(实际)", "Value 2(期望)", "Change Description"])
+        lines = [header]
+        max_cell_diffs = 15
+        for sheet_name, ref, v_actual, v_expected in cell_diffs[:max_cell_diffs]:
+            lines.append(sep.join([sheet_name, ref, v_actual, v_expected, "Entered Value Changed."]))
+        if len(cell_diffs) > max_cell_diffs:
+            lines.append(f"… 共 {len(cell_diffs)} 处单元格差异")
+        for s in other_diffs:
+            lines.append(s)
+        return False, "\n".join(lines)
+    finally:
+        pass
+
+
+def _pdf_get_lines(path):
+    """从 PDF 按行提取文本，返回行列表。依赖 PyMuPDF (fitz)。"""
+    try:
+        import fitz
+    except ImportError:
+        return None
+    try:
+        doc = fitz.open(path)
+        lines = []
+        for i in range(len(doc)):
+            page = doc.load_page(i)
+            text = page.get_text("text") or ""
+            lines.extend(text.splitlines())
+        doc.close()
+        return lines
+    except Exception:
+        return None
+
+
+def compare_pdf_files(file1, file2):
+    """
+    比较两个 PDF 文件：按行提取文本并逐行对比，结果按「行N 期望 / 行N 实际」展示，便于直观查看差异。
+    """
+    if not os.path.exists(file1) or not os.path.exists(file2):
+        return False, "文件不存在"
+    lines1 = _pdf_get_lines(file1)
+    lines2 = _pdf_get_lines(file2)
+    if lines1 is None or lines2 is None:
+        try:
+            import fitz
+        except ImportError:
+            return False, "PDF 比较需要安装 pymupdf: pip install pymupdf"
+        return False, "PDF 无法解析或读取失败"
+    # 按行对齐比较，避免仅按行号逐行对比导致错位
+    lines1 = [l.strip() for l in lines1]
+    lines2 = [l.strip() for l in lines2]
+    diffs = _diff_lines_aligned(lines1, lines2, max_line_diffs=15, snippet_len=80)
+    if not diffs:
+        return True, "相同"
+    parts = []
+    for line_num_exp, line_num_act, expected, actual in diffs:
+        parts.append(f"行{line_num_exp} 期望: {expected}")
+        parts.append(f"行{line_num_act} 实际: {actual}")
+    if len(diffs) >= 15:
+        parts.append("… 仅展示前 15 处行差异")
+    return False, "\n".join(parts)
+
+
+def _csv_cell(rows, r, c):
+    """安全取 CSV 行 r 列 c（0-based），缺行/缺列返回空字符串。"""
+    if r >= len(rows):
+        return ""
+    row = rows[r]
+    if c >= len(row):
+        return ""
+    return (row[c] or "").strip()
+
+
+def compare_csv_files(file1, file2):
+    """
+    比较两个 CSV 文件：逐行逐列对比，输出格式与 Excel 一致（Row | Col | Value 1(实际) | Value 2(期望) | Change Description）。
+    """
+    if not os.path.exists(file1) or not os.path.exists(file2):
+        return False, "文件不存在"
+    try:
+        # utf-8-sig 自动去除 BOM，避免首单元格被误判为差异
+        with open(file1, "r", encoding="utf-8-sig", newline="") as f1:
+            rows1 = list(csv.reader(f1))
+        with open(file2, "r", encoding="utf-8-sig", newline="") as f2:
+            rows2 = list(csv.reader(f2))
+    except Exception as e:
+        return False, f"CSV 无法打开: {e}"
+    max_row = max(len(rows1), len(rows2))
+    max_col = 0
+    for r in range(max_row):
+        max_col = max(max_col, len(rows1[r]) if r < len(rows1) else 0, len(rows2[r]) if r < len(rows2) else 0)
+    cell_diffs = []
+    for r in range(max_row):
+        for c in range(max_col):
+            v1 = _csv_cell(rows1, r, c)
+            v2 = _csv_cell(rows2, r, c)
+            if v1 != v2:
+                s1 = v1 or "(空)"
+                s2 = v2 or "(空)"
+                if len(s1) > MAX_DIFF_SNIPPET:
+                    s1 = s1[: MAX_DIFF_SNIPPET - 2] + "…"
+                if len(s2) > MAX_DIFF_SNIPPET:
+                    s2 = s2[: MAX_DIFF_SNIPPET - 2] + "…"
+                row_num = r + 1
+                col_letter = get_column_letter(c + 1)
+                cell_ref = f"{row_num}|{col_letter}"
+                cell_diffs.append((cell_ref, s1, s2))
+                if len(cell_diffs) >= 15:
+                    break
+        if len(cell_diffs) >= 15:
+            break
+    if not cell_diffs:
+        return True, "相同"
+    sep = " | "
+    header = sep.join(["Row", "Col", "Value 1(实际)", "Value 2(期望)", "Change Description"])
+    lines = [header]
+    for cell_ref, v_actual, v_expected in cell_diffs:
+        row_num, col_letter = cell_ref.split("|", 1)
+        lines.append(sep.join([row_num, col_letter, v_actual, v_expected, "Entered Value Changed."]))
+    if len(cell_diffs) >= 15:
+        lines.append("… 仅展示前 15 处单元格差异")
+    return False, "\n".join(lines)
+
 
 def compare_files_binary(file1, file2):
     """比较两个文件的二进制哈希值"""
@@ -181,18 +488,67 @@ def compare_files_binary(file1, file2):
     else:
         return False, "内容不同"
 
+
 def compare_files(file1, file2):
-    """智能比较文件：图片比像素，其他比哈希"""
+    """智能比较文件：图片/Excel/CSV/PDF 按类型比较，其他比哈希"""
     if not os.path.exists(file1) or not os.path.exists(file2):
         return False, "文件不存在"
         
     ext = os.path.splitext(file1)[1].lower()
     image_extensions = {'.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tiff', '.webp'}
-    
+    excel_extensions = {'.xlsx', '.xlsm'}
+
     if ext in image_extensions:
         return compare_images(file1, file2)
-    else:
-        return compare_files_binary(file1, file2)
+    if ext in excel_extensions:
+        return compare_excel_files(file1, file2)
+    if ext == '.pdf':
+        return compare_pdf_files(file1, file2)
+    if ext == '.csv':
+        return compare_csv_files(file1, file2)
+    return compare_files_binary(file1, file2)
+
+def get_compare_prefix(filename):
+    """
+    从文件名提取用于在 compare_dir 中匹配的前缀：组名-序号（前两段）。
+    例如：case21-18-TTC Purchase Order Report(MJIA0212)_20260309033949.xlsx -> case21-18
+    """
+    base = os.path.splitext(filename)[0]
+    parts = base.split("-")
+    if len(parts) < 2:
+        return None
+    return f"{parts[0]}-{parts[1]}"
+
+
+def find_comparison_file(compare_dir, filename):
+    """
+    在 compare_dir 中按「组名-序号」前缀查找对比文件，不要求文件名完全一致。
+    例如 image_dir 中为 case21-18-TTC...MJIA0212_xxx.xlsx，
+    compare_dir 中为 case21-18-TTC...MJIA0103_xxx.xlsx，只要前缀都是 case21-18 即可匹配。
+    同前缀、同扩展名若有多个，取自然排序后的第一个。
+    返回对比文件的完整路径，未找到返回 None。
+    """
+    prefix = get_compare_prefix(filename)
+    if not prefix:
+        return None
+    ext = os.path.splitext(filename)[1].lower()
+    if not os.path.isdir(compare_dir):
+        return None
+    candidates = []
+    for f in os.listdir(compare_dir):
+        path = os.path.join(compare_dir, f)
+        if os.path.isdir(path):
+            continue
+        if get_compare_prefix(f) != prefix:
+            continue
+        if os.path.splitext(f)[1].lower() != ext:
+            continue
+        candidates.append(f)
+    if not candidates:
+        return None
+    candidates.sort(key=natural_key)
+    return os.path.join(compare_dir, candidates[0])
+
 
 def list_groups(img_dir):
     print(f"正在扫描目录: {img_dir}")
@@ -298,6 +654,10 @@ def write_excel(template_path, img_dir, output_path, compare_dir=None):
     
     print("开始写入数据到Excel...")
     row = 3
+    stat_total = 0
+    stat_same = 0
+    stat_diff = 0
+    stat_cannot = 0
     for g, indices in data:
         print(f"正在处理组 {g}, 共 {len(indices)} 个条目")
         for i, (name, idx) in enumerate(indices, 0):
@@ -306,24 +666,31 @@ def write_excel(template_path, img_dir, output_path, compare_dir=None):
             ws.cell(row=r, column=2).value = idx
             ws.cell(row=r, column=3).value = "Yes"
             ws.cell(row=r, column=4).value = "ok"
-            
-            # 比较文件内容
+            stat_total += 1
+
+            # 比较文件内容（按「组名-序号」前缀在 compare_dir 中查找对比文件，文件名不必完全一致）
             if compare_dir:
                 file1 = os.path.join(img_dir, name)
-                file2 = os.path.join(compare_dir, name)
-                
-                # 如果对比文件存在
-                if os.path.exists(file2):
-                    same, msg = compare_files(file1, file2)
-                    if not same:
-                        cell = ws.cell(row=r, column=5)
-                        cell.value = msg
-                        cell.alignment = cell.alignment.copy(wrap_text=True)
-                    else:
-                        ws.cell(row=r, column=5).value = ""
+                file2 = find_comparison_file(compare_dir, name)
+
+                if file2 and os.path.exists(file2):
+                    try:
+                        same, msg = compare_files(file1, file2)
+                        if same:
+                            stat_same += 1
+                            ws.cell(row=r, column=5).value = ""
+                        else:
+                            stat_diff += 1
+                            cell = ws.cell(row=r, column=5)
+                            cell.value = msg
+                            cell.alignment = cell.alignment.copy(wrap_text=True)
+                    except Exception:
+                        stat_cannot += 1
+                        ws.cell(row=r, column=5).value = "比较过程出错"
                 else:
+                    stat_cannot += 1
                     ws.cell(row=r, column=5).value = "对比文件不存在"
-            
+
         if indices:
             start = row
             end = row + len(indices) - 1
@@ -339,16 +706,31 @@ def write_excel(template_path, img_dir, output_path, compare_dir=None):
         extend_validation(ws, 3, last_row)
     
     print(f"创建输出目录并保存文件: {output_path}")
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     wb.save(output_path)
     print("文件保存成功!")
-    
+
+    # 输出比较统计
+    if compare_dir:
+        print("\n" + "=" * 50)
+        print("比较统计：")
+        print(f"  总共: {stat_total} 个")
+        print(f"  相同: {stat_same} 个")
+        print(f"  有差异: {stat_diff} 个")
+        print(f"  无法比较: {stat_cannot} 个")
+        print("=" * 50 + "\n")
+    else:
+        print(f"\n未配置对比目录，未进行对比；共 {stat_total} 个条目。\n")
+
     total_items = sum(len(v) for _, v in data)
     return total_items
 
 
 def main():
     try:
+        global PRINT_FULL_OCR_IMAGE, OCR_DEBUG_LOG_PATH
         cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "config.json")
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -356,7 +738,13 @@ def main():
         img_dir = cfg["image_dir"]
         output_path = output_path_with_timestamp(cfg["output_path"])
         compare_dir = cfg.get("compare_dir")
-        
+        PRINT_FULL_OCR_IMAGE = bool(cfg.get("print_full_ocr_image", False))
+        log_path = cfg.get("print_full_ocr_image_log", "").strip()
+        if log_path:
+            OCR_DEBUG_LOG_PATH = os.path.join(os.path.dirname(__file__), log_path) if not os.path.isabs(log_path) else log_path
+        else:
+            OCR_DEBUG_LOG_PATH = None
+
         # 配置Tesseract路径
         tesseract_path = cfg.get("tesseract_path")
         

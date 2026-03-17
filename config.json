@@ -1,7 +1,9 @@
 {
   "template_path": "E:\\ST测试\\ST012\\templeate.xlsx",
   "tesseract_path": "D:\\soft\\Tesseract-OCR\\tesseract.exe",
-  "image_dir": "E:\\ST测试\\ST006\\102",
-  "compare_dir": "E:\\ST测试\\ST006\\DT2",
-  "output_path": "E:\\ST测试\\ST006\\checkResult.xlsx"
+  "image_dir": "E:\\ST测试\\ST012\\102",
+  "compare_dir": "E:\\ST测试\\ST012\\DT2",
+  "output_path": "E:\\ST测试\\ST012\\checkResult.xlsx",
+  "print_full_ocr_image": true,
+  "print_full_ocr_image_log": "ocr_debug.log"
 }

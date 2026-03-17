@@ -1,0 +1,14 @@
+# Python 3.x 项目依赖。安装：pip install -r requirements.txt
+# 详见 README.md「依赖安装」与 DEPENDENCIES.md
+
+# Excel 读写与样式
+openpyxl>=3.0.0
+
+# 图片处理与像素比较
+Pillow>=9.0.0
+
+# 图片内文字识别（OCR），需另行安装 Tesseract-OCR 程序
+pytesseract>=0.3.10
+
+# PDF 按行提取与比较
+pymupdf>=1.23.0
